@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Performance
+
+#### DX12
+
+- Pipeline caches can reuse static DXC shader output across runs.
+
 ## v30.0.1 (2026-08-21)
 
 ### Bug Fixes

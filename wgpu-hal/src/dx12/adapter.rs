@@ -565,6 +565,11 @@ impl super::Adapter {
         features.set(wgt::Features::TEXTURE_FORMAT_P010, p010_format_supported);
 
         features.set(
+            wgt::Features::PIPELINE_CACHE,
+            compiler_container.pipeline_cache_key().is_some(),
+        );
+
+        features.set(
             wgt::Features::SHADER_INT64,
             shader_model >= naga::back::hlsl::ShaderModel::V6_0
                 && hr.is_ok()

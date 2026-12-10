@@ -85,6 +85,7 @@ mod descriptor;
 mod device;
 mod device_creation;
 mod instance;
+mod pipeline_cache;
 mod pipeline_desc;
 mod sampler;
 mod shader_compilation;
@@ -113,6 +114,7 @@ use windows::{
 };
 
 use self::dcomp::DCompLib;
+pub use self::pipeline_cache::PipelineCache;
 use crate::auxil::{
     self,
     dxgi::{
@@ -1353,7 +1355,7 @@ pub(super) struct ShaderCacheValue {
 pub(super) enum CompiledShader {
     Dxc(Direct3D::Dxc::IDxcBlob),
     Fxc(Direct3D::ID3DBlob),
-    Precompiled(Vec<u8>),
+    Precompiled(Arc<[u8]>),
 }
 
 impl CompiledShader {
@@ -1403,11 +1405,6 @@ unsafe impl Sync for ComputePipeline {}
 pub struct RayTracingPipeline {}
 
 impl crate::DynRayTracingPipeline for RayTracingPipeline {}
-
-#[derive(Debug)]
-pub struct PipelineCache;
-
-impl crate::DynPipelineCache for PipelineCache {}
 
 #[derive(Debug)]
 pub struct AccelerationStructure {

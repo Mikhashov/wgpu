@@ -146,6 +146,7 @@ dx12 = [
     "dep:parking_lot",
     "dep:profiling",
     "dep:range-alloc",
+    "dep:sha2",
     "dep:windows-core",
     "gpu-allocator/d3d12",
     "naga/hlsl-out",
@@ -274,6 +275,7 @@ windows-result = { workspace = true, optional = true }
 # Backend: Dx12
 bit-set = { workspace = true, optional = true }
 range-alloc = { workspace = true, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
 once_cell = { workspace = true, optional = true }
 # backend: GLES
 glutin_wgl_sys = { workspace = true, optional = true }

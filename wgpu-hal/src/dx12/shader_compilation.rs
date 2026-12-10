@@ -3,6 +3,7 @@ use core::ffi::CStr;
 use std::path::PathBuf;
 
 use crate::auxil::dxgi::result::HResult;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
@@ -104,6 +105,15 @@ impl CompilerContainer {
         }
     }
 
+    pub(super) fn pipeline_cache_key(&self) -> Option<[u8; 16]> {
+        match self {
+            // DXIL cache format v1, mach-dxcompiler-rs 0.1.6 (48d5a66.1).
+            Self::StaticDxc(_) => Some(*b"dxil-v1-48d5a66\x01"),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
         &self,
         device: &super::Device,
@@ -112,6 +122,7 @@ impl CompilerContainer {
         raw_ep: &str,
         stage_bit: wgt::ShaderStages,
         full_stage: &str,
+        pipeline_cache: Option<&super::PipelineCache>,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
             CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
@@ -132,6 +143,7 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 compiler,
+                pipeline_cache,
             ),
         }
     }
@@ -362,6 +374,7 @@ fn as_err_str(blob: &Dxc::IDxcBlobUtf8) -> Result<&str, crate::DeviceError> {
         .map_err(|_| crate::DeviceError::Unexpected)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_dxc(
     device: &crate::dx12::Device,
     source: &str,
@@ -370,6 +383,7 @@ fn compile_dxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     compiler: &Dxc::IDxcCompiler3,
+    pipeline_cache: Option<&super::PipelineCache>,
 ) -> Result<crate::dx12::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_dxc");
 
@@ -418,6 +432,21 @@ fn compile_dxc(
         compile_args.push(windows::core::w!("-enable-16bit-types"));
     }
 
+    let cache_key = pipeline_cache.map(|cache| {
+        let mut hash = Sha256::new();
+        hash.update((source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+        for arg in &compile_args {
+            let units = unsafe { arg.as_wide() };
+            hash.update((units.len() as u64).to_le_bytes());
+            hash.update(bytemuck::cast_slice::<u16, u8>(units));
+        }
+        (cache, <[u8; 32]>::from(hash.finalize()))
+    });
+    if let Some(bytes) = cache_key.and_then(|(cache, key)| cache.get(&key)) {
+        return Ok(super::CompiledShader::Precompiled(bytes));
+    }
+
     let buffer = Dxc::DxcBuffer {
         Ptr: source.as_ptr().cast(),
         Size: source.len(),
@@ -445,6 +474,14 @@ fn compile_dxc(
     }
 
     let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
+    if let Some((cache, key)) = cache_key {
+        let ptr = unsafe { blob.GetBufferPointer().cast::<u8>() };
+        let size = unsafe { blob.GetBufferSize() };
+        if !ptr.is_null() {
+            let data = unsafe { core::slice::from_raw_parts(ptr, size) };
+            cache.insert(key, data);
+        }
+    }
 
     Ok(crate::dx12::CompiledShader::Dxc(blob))
 }

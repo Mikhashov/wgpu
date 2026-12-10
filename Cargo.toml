@@ -283,7 +283,8 @@ ash = "0.38"
 
 # DX12 dependencies
 range-alloc = "0.1"
-mach-dxcompiler-rs = { version = "0.1.4", default-features = false } # remember to increase max_shader_model if applicable
+# Update the DXIL cache key with this compiler pin.
+mach-dxcompiler-rs = { version = "=0.1.6", default-features = false }
 windows-core = { version = "0.62", default-features = false }
 windows-result = { version = "0.4", default-features = false }
 
