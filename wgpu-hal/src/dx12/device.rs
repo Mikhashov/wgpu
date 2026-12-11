@@ -285,6 +285,7 @@ impl super::Device {
         naga_stage: naga::ShaderStage,
         fragment_stage: Option<&crate::ProgrammableStage<super::ShaderModule>>,
         multisampled: bool,
+        pipeline_cache: Option<&super::PipelineCache>,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         let stage_bit = auxil::map_naga_stage(naga_stage);
 
@@ -325,7 +326,7 @@ impl super::Device {
             &layout.naga_options
         };
 
-        let key = match &stage.module.source {
+        let (key, pipeline_cache) = match &stage.module.source {
             super::ShaderModuleSource::Naga(naga_shader) => {
                 use naga::back::hlsl;
 
@@ -388,19 +389,25 @@ impl super::Device {
                     "Naga generated shader for {entry_point:?} at {naga_stage:?}:\n{source}"
                 );
 
+                (
+                    ShaderCacheKey {
+                        source,
+                        entry_point,
+                        stage: naga_stage,
+                        shader_model: naga_options.shader_model,
+                    },
+                    pipeline_cache,
+                )
+            }
+            super::ShaderModuleSource::HlslPassthrough(passthrough) => (
                 ShaderCacheKey {
-                    source,
-                    entry_point,
+                    source: passthrough.shader.clone(),
+                    entry_point: stage.entry_point.to_string(),
                     stage: naga_stage,
                     shader_model: naga_options.shader_model,
-                }
-            }
-            super::ShaderModuleSource::HlslPassthrough(passthrough) => ShaderCacheKey {
-                source: passthrough.shader.clone(),
-                entry_point: stage.entry_point.to_string(),
-                stage: naga_stage,
-                shader_model: naga_options.shader_model,
-            },
+                },
+                None,
+            ),
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
                 return Ok(passthrough.shader.as_slice().into())
             }
@@ -430,6 +437,7 @@ impl super::Device {
             &key.entry_point,
             stage_bit,
             &full_stage,
+            pipeline_cache,
         )?;
 
         {
@@ -2051,6 +2059,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Fragment,
                     None,
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?)
             }
             None => None,
@@ -2165,6 +2174,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Vertex,
                     desc.fragment_stage.as_ref(),
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?);
 
                 for (i, (stride, vbuf)) in vertex_strides.iter_mut().zip(vertex_buffers).enumerate()
@@ -2239,6 +2249,7 @@ impl crate::Device for super::Device {
                         naga::ShaderStage::Task,
                         desc.fragment_stage.as_ref(),
                         1 < desc.multisample.count,
+                        desc.cache,
                     )?)
                 } else {
                     None
@@ -2255,6 +2266,7 @@ impl crate::Device for super::Device {
                     naga::ShaderStage::Mesh,
                     desc.fragment_stage.as_ref(),
                     1 < desc.multisample.count,
+                    desc.cache,
                 )?);
                 stream_desc.task_shader = task_shader;
                 stream_desc.mesh_shader = blob_ms.as_ref().unwrap().create_native_shader();
@@ -2313,6 +2325,7 @@ impl crate::Device for super::Device {
             naga::ShaderStage::Compute,
             None,
             false,
+            desc.cache,
         )?;
 
         let pair = {
@@ -2377,9 +2390,17 @@ impl crate::Device for super::Device {
 
     unsafe fn create_pipeline_cache(
         &self,
-        _desc: &crate::PipelineCacheDescriptor<'_>,
+        desc: &crate::PipelineCacheDescriptor<'_>,
     ) -> Result<super::PipelineCache, crate::PipelineCacheError> {
-        Ok(super::PipelineCache)
+        Ok(super::PipelineCache::from_data(desc.data))
+    }
+
+    fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
+        self.compiler_container.pipeline_cache_key()
+    }
+
+    unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        Some(cache.data())
     }
     unsafe fn destroy_pipeline_cache(&self, _: super::PipelineCache) {}
 

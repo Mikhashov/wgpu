@@ -1,5 +1,6 @@
 use alloc::{string::ToString, sync::Arc, vec::Vec};
 use core::mem::{size_of, ManuallyDrop};
+use wgpu_sync::atomic::AtomicU64;
 
 use crate::device::stage_compiler::StageCompiler;
 #[cfg(feature = "trace")]
@@ -348,14 +349,17 @@ impl Device {
             flags: desc.flags,
             update_mode: desc.update_mode,
             built_index: RwLock::new(rank::TLAS_BUILT_INDEX, None),
-            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Vec::new()),
+            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Arc::default()),
+            retained: Mutex::new(rank::TLAS_RETAINED, Default::default()),
+            build_serial: AtomicU64::new(0),
+            submitted_serial: AtomicU64::new(0),
             label: desc.label.to_string(),
             max_instance_count: desc.max_instances,
             tracking_data: TrackingData::new(self.tracker_indices.tlas_s.clone()),
             max_intersection_index: RwLock::new(rank::TLAS_MAX_INTERSECTION_IDX, None),
             required_intersection_types: RwLock::new(
                 rank::TLAS_REQUIRED_INTERSECTION_TYPES,
-                Vec::new(),
+                Arc::default(),
             ),
         }))
     }

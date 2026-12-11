@@ -1657,10 +1657,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
-        unsafe { self.prepare_draw(0, 0) };
+        // wgpu-core's validated commands carry their special constants, as
+        // in the draws without a count; its own are plain, and a pipeline
+        // that reads no vertex or instance index needs none.
+        let validated = self.pass.count_validated;
+        if validated {
+            unsafe { self.prepare_vertex_buffers() };
+            self.update_root_elements();
+        } else {
+            unsafe { self.prepare_draw(0, 0) };
+        }
+
+        let cmd_signature = &self
+            .pass
+            .layout
+            .special_constants
+            .as_ref()
+            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+            .filter(|_| validated)
+            .unwrap_or_else(|| &self.shared.cmd_signatures)
+            .draw;
         unsafe {
             self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.draw,
+                cmd_signature,
                 max_count,
                 &buffer.resource,
                 offset,
@@ -1677,10 +1696,29 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
-        unsafe { self.prepare_draw(0, 0) };
+        // wgpu-core's validated commands carry their special constants, as
+        // in the draws without a count; its own are plain, and a pipeline
+        // that reads no vertex or instance index needs none.
+        let validated = self.pass.count_validated;
+        if validated {
+            unsafe { self.prepare_vertex_buffers() };
+            self.update_root_elements();
+        } else {
+            unsafe { self.prepare_draw(0, 0) };
+        }
+
+        let cmd_signature = &self
+            .pass
+            .layout
+            .special_constants
+            .as_ref()
+            .and_then(|sc| sc.indirect_cmd_signatures.as_ref())
+            .filter(|_| validated)
+            .unwrap_or_else(|| &self.shared.cmd_signatures)
+            .draw_indexed;
         unsafe {
             self.list.as_ref().unwrap().ExecuteIndirect(
-                &self.shared.cmd_signatures.draw_indexed,
+                cmd_signature,
                 max_count,
                 &buffer.resource,
                 offset,
@@ -1688,6 +1726,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 count_offset,
             )
         }
+    }
+    unsafe fn set_indirect_count_validated(&mut self, validated: bool) {
+        self.pass.count_validated = validated;
     }
     unsafe fn draw_mesh_tasks_indirect_count(
         &mut self,
@@ -1951,12 +1992,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     .resource
                     .GetGPUVirtualAddress()
             };
-            let src_acceleration_structure_address = descriptor
-                .source_acceleration_structure
-                .as_ref()
-                .map_or(0, |source| unsafe {
-                    source.resource.GetGPUVirtualAddress()
-                });
+            // An update without a source is done in place: D3D12 takes that
+            // from a source address equal to the destination's, not from 0.
+            let src_acceleration_structure_address = match descriptor.source_acceleration_structure
+            {
+                Some(source) => unsafe { source.resource.GetGPUVirtualAddress() },
+                None if descriptor.mode == crate::AccelerationStructureBuildMode::Update => {
+                    dst_acceleration_structure_address
+                }
+                None => 0,
+            };
             let scratch_address = unsafe {
                 descriptor.scratch_buffer.resource.GetGPUVirtualAddress()
                     + descriptor.scratch_buffer_offset

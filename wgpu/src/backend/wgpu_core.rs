@@ -2435,32 +2435,43 @@ impl dispatch::CommandEncoderInterface for CoreCommandEncoder {
             }
         });
 
-        let tlas = tlas.into_iter().map(|e| {
-            let instances = e
-                .instances
-                .iter()
-                .map(|instance: &Option<crate::TlasInstance>| {
-                    instance
-                        .as_ref()
-                        .map(|instance| wgc::ray_tracing::ArcTlasInstance {
-                            blas: instance.blas.as_core().wgpu_blas.clone(),
-                            transform: instance.transform,
-                            custom_data: instance.custom_data,
-                            mask: instance.mask,
-                            intersection_index: instance.intersection_index,
-                            flags: instance.flags,
-                        })
+        fn core_instance(
+            instance: &Option<crate::TlasInstance>,
+        ) -> Option<wgc::ray_tracing::TlasInstance<'_>> {
+            instance
+                .as_ref()
+                .map(|instance| wgc::ray_tracing::TlasInstance {
+                    blas: instance.blas.as_core().wgpu_blas.clone(),
+                    transform: &instance.transform,
+                    custom_data: instance.custom_data,
+                    mask: instance.mask,
+                    intersection_index: instance.intersection_index,
+                    flags: instance.flags,
                 })
-                .collect();
-            wgc::ray_tracing::ArcTlasPackage {
+        }
+        let tlas = tlas.into_iter().map(|e| {
+            let (seq, dirty, rebuild) = e.changes.take();
+            let changed = dirty.clone().into_iter().flat_map(|range| {
+                e.instances[range.start as usize..range.end as usize]
+                    .iter()
+                    .map(core_instance)
+            });
+            wgc::ray_tracing::TlasPackage {
                 tlas: e.inner.as_core().wgpu_tlas.clone(),
-                instances,
+                instances: Box::new(e.instances.iter().map(core_instance)),
                 lowest_unmodified: e.lowest_unmodified,
+                changes: Some(wgc::ray_tracing::TlasChanges {
+                    source: e.changes.id,
+                    seq,
+                    dirty,
+                    instances: Box::new(changed),
+                }),
+                rebuild,
             }
         });
 
         self.wgpu_command_encoder
-            .build_acceleration_structures(blas, tlas.collect())
+            .build_acceleration_structures(blas, tlas)
     }
 
     fn transition_resources<'a>(

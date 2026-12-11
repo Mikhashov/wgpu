@@ -553,6 +553,7 @@ impl super::Adapter {
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_BORDER
             | wgt::Features::ADDRESS_MODE_CLAMP_TO_ZERO
             | wgt::Features::CLEAR_TEXTURE
+            | wgt::Features::CLIP_DISTANCES
             | wgt::Features::DEPTH32FLOAT_STENCIL8
             | wgt::Features::DEPTH_CLIP_CONTROL
             | wgt::Features::DUAL_SOURCE_BLENDING
@@ -660,6 +661,11 @@ impl super::Adapter {
             }
         };
         features.set(wgt::Features::TEXTURE_FORMAT_P010, p010_format_supported);
+
+        features.set(
+            wgt::Features::PIPELINE_CACHE,
+            compiler_container.pipeline_cache_key().is_some(),
+        );
 
         features.set(
             wgt::Features::SHADER_INT64,

@@ -4761,6 +4761,7 @@ impl Device {
         }
 
         let mut io = validation::StageIo::default();
+        let mut reads_draw_index = true;
 
         let mut vertex_steps;
         let mut hal_vertex_buffer_layouts;
@@ -5160,7 +5161,9 @@ impl Device {
                     topology: desc.primitive.topology,
                     compare_function: desc.depth_stencil.as_ref().and_then(|d| d.depth_compare),
                 };
-                vertex_stage = Some(compiler.compile(&vertex.stage, stage)?);
+                let compiled = compiler.compile(&vertex.stage, stage)?;
+                reads_draw_index = compiled.reads_draw_index;
+                vertex_stage = Some(compiled);
                 task_stage = None;
                 mesh_stage = None;
             }
@@ -5416,6 +5419,7 @@ impl Device {
             tracking_data: TrackingData::new(self.tracker_indices.render_pipelines.clone()),
             is_mesh,
             has_task_shader,
+            reads_draw_index,
         };
 
         let pipeline = Arc::new(pipeline);

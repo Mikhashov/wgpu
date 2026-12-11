@@ -17,8 +17,10 @@ mod as_create;
 mod as_use_after_free;
 mod limits;
 mod pipelines;
+mod ray_query_reinit;
 mod scene;
 mod shader;
+mod tlas_partial;
 mod trace_rays_indirect;
 
 pub fn all_tests(tests: &mut Vec<wgpu_test::GpuTestInitializer>) {
@@ -27,10 +29,12 @@ pub fn all_tests(tests: &mut Vec<wgpu_test::GpuTestInitializer>) {
     as_create::all_tests(tests);
     as_use_after_free::all_tests(tests);
     limits::all_tests(tests);
+    ray_query_reinit::all_tests(tests);
     scene::all_tests(tests);
     shader::all_tests(tests);
     pipelines::all_tests(tests);
     trace_rays_indirect::all_tests(tests);
+    tlas_partial::all_tests(tests);
 }
 
 fn acceleration_structure_limits() -> wgpu::Limits {

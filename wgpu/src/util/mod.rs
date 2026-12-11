@@ -111,7 +111,8 @@ impl core::ops::Deref for DownloadBuffer {
 /// If this returns `None`, the adapter doesn't support [`PipelineCache`].
 /// This may be because the API doesn't support application managed caches
 /// (such as browser WebGPU), or that `wgpu` hasn't implemented it for
-/// that API yet.
+/// that API yet. Check [`wgt::Features::PIPELINE_CACHE`] on the device before
+/// creating a cache.
 ///
 /// This key could be used as a filename, as seen in the example below.
 ///
@@ -123,7 +124,11 @@ impl core::ops::Deref for DownloadBuffer {
 /// # let adapter_info = todo!();
 /// # let device: wgpu::Device = todo!();
 /// let cache_dir: PathBuf = unimplemented!("Some reasonable platform-specific cache directory for your app.");
-/// let filename = wgpu::util::pipeline_cache_key(&adapter_info);
+/// let filename = if device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+///     wgpu::util::pipeline_cache_key(&adapter_info)
+/// } else {
+///     None
+/// };
 /// let (pipeline_cache, cache_file) = if let Some(filename) = filename {
 ///     let cache_path = cache_dir.join(&filename);
 ///     // If we failed to read the cache, for whatever reason, treat the data as lost.
@@ -165,6 +170,10 @@ pub fn pipeline_cache_key(adapter_info: &wgt::AdapterInfo) -> Option<String> {
             // version match, which may lead to clearing an outdated
             // cache for the same device.
             "wgpu_pipeline_cache_vulkan_{}_{}",
+            adapter_info.vendor, adapter_info.device
+        )),
+        wgt::Backend::Dx12 => Some(format!(
+            "wgpu_pipeline_cache_dx12_{}_{}",
             adapter_info.vendor, adapter_info.device
         )),
         _ => None,

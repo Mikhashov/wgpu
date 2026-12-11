@@ -42,6 +42,11 @@ Bottom level categories:
 
 ## Unreleased
 
+### Kiln fork
+
+- Port Kiln's DX12 indirect draws, clip distances, ray queries and static DXC cache to wgpu 31.0.1.
+- Retain Vulkan diagnostic checkpoints, TLAS partial uploads and in-place updates. Only reuse instance data from submissions that reached the driver.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes

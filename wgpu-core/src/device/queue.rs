@@ -29,7 +29,7 @@ use crate::{
     get_lowest_common_denom, hal_label,
     init_tracker::{has_copy_partial_init_tracker_coverage, TextureInitRange},
     lock::{rank, Mutex, MutexGuard, RwLock, RwLockWriteGuard},
-    ray_tracing::{BlasCompactReadyPendingClosure, CompactBlasError},
+    ray_tracing::{BlasCompactReadyPendingClosure, CompactBlasError, TlasBuildSerials},
     ray_tracing_pipeline,
     resource::{
         Blas, BlasCompactState, BlasDescriptor, BlasState, Buffer, BufferAccessError,
@@ -77,7 +77,7 @@ impl Queue {
         let mut pending_writes = PendingWrites::new(pending_encoder, instance_flags);
 
         let zero_buffer = device.zero_buffer.as_ref();
-        pending_writes.activate();
+        pending_writes.activate(&device)?;
         unsafe {
             pending_writes
                 .command_encoder
@@ -146,7 +146,7 @@ impl Queue {
         if needs_clear {
             // After encoding the clear operation, we must not return without
             // adding the texture to `pending_writes`.
-            let encoder = pending_writes.activate();
+            let encoder = pending_writes.activate(device)?;
             let mut trackers = device.trackers.lock();
             crate::command::clear_texture(
                 texture,
@@ -207,7 +207,7 @@ impl Queue {
                 .map(|pt| pt.into_hal(raw_texture))
                 .collect();
 
-            let encoder = pending_writes.activate();
+            let encoder = pending_writes.activate(device)?;
             // SAFETY:
             // - The encoder is in the recording state after `activate()`
             // - The texture is kept alive by adding it to `PendingWrites` below
@@ -338,6 +338,9 @@ pub type SubmittedWorkDoneClosure = Box<dyn FnOnce() + 'static>;
 pub enum TempResource {
     StagingBuffer(FlushedStagingBuffer),
     ScratchBuffer(ScratchBuffer),
+    /// The bottom levels of a top level built: a build that uploads only the
+    /// changed instances has the others in no tracker.
+    TlasDependencies(Arc<Vec<Arc<Blas>>>),
     DestroyedBuffer(DestroyedBuffer),
     DestroyedTexture(DestroyedTexture),
     DestroyedQuerySet(DestroyedQuerySet),
@@ -553,7 +556,7 @@ impl PendingWrites {
 
         let dst_raw = buffer.try_raw(snatch_guard)?;
 
-        let encoder = self.activate();
+        let encoder = self.activate(device)?;
         unsafe {
             if let Some(transition) = inline_transition {
                 encoder.transition_buffers(&[transition.into_hal(buffer, snatch_guard)]);
@@ -670,7 +673,10 @@ impl PendingWrites {
         }
     }
 
-    pub fn activate(&mut self) -> &mut dyn hal::DynCommandEncoder {
+    pub fn activate(
+        &mut self,
+        device: &Device,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_recording {
             unsafe {
                 self.command_encoder
@@ -678,11 +684,11 @@ impl PendingWrites {
                         Some("(wgpu internal) PendingWrites"),
                         self.instance_flags,
                     ))
-                    .unwrap();
+                    .map_err(|e| device.handle_hal_error(e))?;
             }
             self.is_recording = true;
         }
-        self.command_encoder.as_mut()
+        Ok(self.command_encoder.as_mut())
     }
 }
 
@@ -844,6 +850,9 @@ pub(crate) struct PendingSubmission<'a> {
     /// requires that the list contains no duplicates, so we store them in a
     /// `HashMap` keyed by `SurfaceTexture` address.
     surface_textures: FastHashMap<*const Texture, Arc<Texture>>,
+
+    /// TLAS builds recorded by this batch, published only once it reaches the GPU.
+    tlas_build_serials: TlasBuildSerials,
 
     /// The index this submission has been assigned.
     pub index: SubmissionIndex,
@@ -1079,10 +1088,8 @@ impl Queue {
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
-        // The staging buffer's own `MAP_WRITE` -> `COPY_SRC` transition is
-        // hoisted by `PendingWrites::consume`, which our caller invokes.
         let inline_transition = pending_writes.hoist_buffer_barrier(&buffer, transition);
-        let encoder = pending_writes.activate();
+        let encoder = pending_writes.activate(&self.device)?;
         unsafe {
             if let Some(transition) = inline_transition {
                 encoder.transition_buffers(&[transition.into_hal(&buffer, snatch_guard)]);
@@ -1193,7 +1200,7 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
-        let encoder = pending_writes.activate();
+        let encoder = pending_writes.activate(&self.device)?;
 
         // If the copy does not fully cover the layers, we need to initialize to
         // zero *first* as we don't keep track of partial texture layer inits.
@@ -1487,7 +1494,7 @@ impl Queue {
         }
 
         let mut pending_writes = self.pending_writes.lock();
-        let encoder = pending_writes.activate();
+        let encoder = pending_writes.activate(&self.device)?;
 
         // If the copy does not fully cover the layers, we need to initialize to
         // zero *first* as we don't keep track of partial texture layer inits.
@@ -1708,12 +1715,9 @@ impl Queue {
                         Ok(cmd_buf_data) => {
                             let res = validate_command_buffer(
                                 command_buffer,
-                                self,
                                 &cmd_buf_data,
-                                &submission.snatch_guard,
-                                &mut submission.surface_textures,
+                                &mut submission,
                                 &mut used_surface_textures,
-                                &mut submission.command_index_guard,
                             );
                             if let Err(err) = res {
                                 #[cfg(feature = "trace")]
@@ -1978,6 +1982,7 @@ impl Queue {
             snatch_guard,
             executions: Vec::new(),
             surface_textures: FastHashMap::default(),
+            tlas_build_serials: TlasBuildSerials::default(),
             index,
         };
 
@@ -2010,6 +2015,7 @@ impl Queue {
             command_index_guard,
             mut executions,
             mut surface_textures,
+            tlas_build_serials,
             index: submit_index,
         } = prepared;
 
@@ -2099,6 +2105,10 @@ impl Queue {
             self.device
                 .last_successful_submission_index
                 .fetch_max(submit_index, Ordering::SeqCst);
+        }
+
+        for (tlas, serial) in tlas_build_serials.into_values() {
+            tlas.submitted_serial.store(serial, Ordering::Relaxed);
         }
 
         // this will register the new submission to the life time tracker
@@ -2201,7 +2211,7 @@ impl Queue {
 
         let mut command_indices_lock = device.command_indices.write();
         let mut pending_writes = self.pending_writes.lock();
-        let cmd_buf_raw = pending_writes.activate();
+        let cmd_buf_raw = pending_writes.activate(&device)?;
 
         let raw = unsafe {
             device
@@ -2269,14 +2279,12 @@ impl Queue {
 
 fn validate_command_buffer(
     command_buffer: &CommandBuffer,
-    queue: &Queue,
     cmd_buf_data: &crate::command::CommandBufferMutable,
-    snatch_guard: &SnatchGuard,
-    surface_textures: &mut FastHashMap<*const Texture, Arc<Texture>>,
+    submission: &mut PendingSubmission<'_>,
     used_surface_textures: &mut track::TextureUsageScope,
-    command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
 ) -> Result<(), QueueSubmitError> {
-    command_buffer.same_device_as(queue)?;
+    command_buffer.same_device_as(submission.queue)?;
+    let snatch_guard = &submission.snatch_guard;
 
     {
         profiling::scope!("check resource state");
@@ -2299,7 +2307,9 @@ fn validate_command_buffer(
                     TextureInner::Native { .. } => false,
                     TextureInner::Surface { .. } => {
                         // Compare the Arcs by pointer as Textures don't implement Eq.
-                        surface_textures.insert(Arc::as_ptr(texture), texture.clone());
+                        submission
+                            .surface_textures
+                            .insert(Arc::as_ptr(texture), texture.clone());
 
                         true
                     }
@@ -2330,9 +2340,11 @@ fn validate_command_buffer(
             }
         }
 
-        if let Err(e) =
-            cmd_buf_data.validate_acceleration_structure_actions(snatch_guard, command_index_guard)
-        {
+        if let Err(e) = cmd_buf_data.validate_acceleration_structure_actions(
+            snatch_guard,
+            &mut submission.command_index_guard,
+            &mut submission.tlas_build_serials,
+        ) {
             return Err(e.into());
         }
     }

@@ -180,7 +180,7 @@ impl ShaderBindingData {
             let staging_buf = staging.flush();
 
             let mut writes = queue.pending_writes.lock();
-            let encoder = writes.activate();
+            let encoder = writes.activate(&device)?;
             unsafe {
                 encoder.transition_buffers(&[
                     hal::BufferBarrier {

@@ -1,17 +1,12 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    cmp::max,
-    mem,
-    num::NonZeroU64,
-    ops::{Deref, Range},
-};
+use core::{cmp::max, num::NonZeroU64, sync::atomic::Ordering};
 
-use wgt::{math::align_to, BufferUsages, BufferUses, Features};
+use wgt::{math::align_to, BufferUsages, BufferUses};
 
 use crate::{
     command::encoder::EncodingState,
-    ray_tracing::{AsAction, AsBuild, TlasBuild, ValidateAsActionsError},
-    resource::{Buffer, InvalidResourceError},
+    ray_tracing::{AsAction, AsBuild, TlasBuild, TlasBuildSerials, ValidateAsActionsError},
+    resource::{Buffer, InvalidResourceError, ParentDevice},
 };
 use crate::{command::EncoderStateError, device::resource::CommandIndices};
 use crate::{
@@ -20,14 +15,12 @@ use crate::{
     init_tracker::MemoryInitKind,
     ray_tracing::{
         ArcBlasAabbGeometry, ArcBlasBuildEntry, ArcBlasGeometries, ArcBlasTriangleGeometry,
-        ArcTlasPackage, BlasBuildEntry, BlasGeometries, BuildAccelerationStructureError,
-        OwnedBlasBuildEntry, OwnedTlasPackage,
+        ArcTlasInstance, ArcTlasPackage, BlasBuildEntry, BlasGeometries,
+        BuildAccelerationStructureError, OwnedBlasBuildEntry, OwnedTlasPackage, TlasPackage,
     },
     resource::{Blas, BlasCompactState, Labeled, StagingBuffer, Tlas, Trackable},
     scratch::ScratchBuffer,
     snatch::SnatchGuard,
-    track::TrackerIndex,
-    FastHashSet,
 };
 use crate::{lock::RwLockWriteGuard, resource::RawResourceAccess};
 
@@ -45,7 +38,10 @@ struct UnsafeTlasStore<'a> {
 
 struct TlasStore<'a> {
     internal: UnsafeTlasStore<'a>,
-    range: Range<usize>,
+    /// The instances' bytes in the staging buffer to the instance buffer.
+    uploads: Vec<hal::BufferCopy>,
+    /// Update the structure in place instead of building it.
+    update: bool,
 }
 
 impl super::CommandEncoder {
@@ -77,9 +73,11 @@ impl super::CommandEncoder {
                     tlas.check_is_valid()?;
                     build_command.tlas_s_built.push(TlasBuild {
                         tlas,
-                        dependencies: Vec::new(),
+                        dependencies: Arc::default(),
                         max_intersection_idx: None,
-                        required_intersection_types: Vec::new(),
+                        required_intersection_types: Arc::default(),
+                        serial: 0,
+                        base: None,
                     });
                 }
 
@@ -106,11 +104,15 @@ impl super::CommandEncoder {
     fn build_acceleration_structures_inner<'a>(
         self: &Arc<Self>,
         blas_iter: impl Iterator<Item = BlasBuildEntry<'a, Arc<Blas>, Arc<Buffer>>>,
-        tlases: Vec<ArcTlasPackage>,
+        tlas_iter: impl Iterator<Item = TlasPackage<'a>>,
     ) -> Result<(), EncoderStateError> {
         profiling::scope!("CommandEncoder::build_acceleration_structures");
 
         let mut cmd_buf_data = self.data.lock();
+        #[cfg(feature = "trace")]
+        let tracing = self.device.trace.lock().is_some();
+        #[cfg(not(feature = "trace"))]
+        let tracing = false;
 
         cmd_buf_data.push_with(|| -> Result<_, BuildAccelerationStructureError> {
             let blas = blas_iter
@@ -168,23 +170,83 @@ impl super::CommandEncoder {
                 })
                 .collect::<Result<_, BuildAccelerationStructureError>>()?;
 
-            for tlas_package in &tlases {
-                tlas_package.tlas.check_is_valid()?;
-                for instance in tlas_package.instances.iter().flatten() {
-                    instance.blas.check_is_valid()?;
-                }
-            }
+            let tlas = tlas_iter
+                .map(|tlas_package| {
+                    let tlas = tlas_package.tlas;
+                    tlas.check_is_valid()?;
+                    tlas.same_device(&self.device)?;
+                    // Taken out for the time of the call: dropped by an error,
+                    // and the next build uploads every instance.
+                    let mut retained = core::mem::take(&mut *tlas.retained.lock());
+                    let changes = tlas_package.changes.filter(|_| !tracing);
+                    // The last build recorded has been submitted: this one
+                    // runs on the instance buffer and the structure it left.
+                    let in_order = retained.serial != 0
+                        && retained.serial == tlas.submitted_serial.load(Ordering::Relaxed);
+                    let update = in_order
+                        && !tlas_package.rebuild
+                        && tlas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate
+                        && tlas
+                            .flags
+                            .contains(wgt::AccelerationStructureFlags::ALLOW_UPDATE);
+                    let identity = changes
+                        .as_ref()
+                        .map_or((0, 0), |changes| (changes.source, changes.seq));
+                    // The changed instances alone, where that build was the
+                    // caller's previous one.
+                    let changes = changes.filter(|changes| {
+                        let dirty = &changes.dirty;
+                        in_order
+                            && changes.source == retained.source
+                            && changes.seq == retained.seq.wrapping_add(1)
+                            && dirty.iter().all(|range| range.start < range.end)
+                            && dirty.windows(2).all(|pair| pair[0].end <= pair[1].start)
+                            && dirty
+                                .last()
+                                .is_none_or(|range| range.end as usize <= retained.slots())
+                    });
+                    let (dirty, taken) = match changes {
+                        Some(changes) => (Some(changes.dirty), changes.instances),
+                        None => (None, tlas_package.instances),
+                    };
+                    let instances: Vec<_> = taken.map(|instance| {
+                        instance.map(|instance| ArcTlasInstance {
+                            blas: instance.blas,
+                            transform: *instance.transform,
+                            custom_data: instance.custom_data,
+                            mask: instance.mask,
+                            intersection_index: instance.intersection_index,
+                            flags: instance.flags,
+                        })
+                    }).collect();
+                    if dirty.as_ref().is_some_and(|ranges| {
+                        ranges.iter().map(|range| range.len()).sum::<usize>() != instances.len()
+                    }) {
+                        return Err(BuildAccelerationStructureError::TlasInvalidChangeRanges(tlas.error_ident()));
+                    }
+                    let build = retained.apply(&tlas, dirty.as_deref(), &instances, update)?;
+                    (retained.source, retained.seq) = identity;
+                    let previous = core::mem::replace(&mut *tlas.retained.lock(), retained);
+                    drop(previous);
+                    Ok(ArcTlasPackage {
+                        tlas,
+                        instances,
+                        lowest_unmodified: tlas_package.lowest_unmodified,
+                        build: Some(Arc::new(build)),
+                    })
+                })
+                .collect::<Result<_, BuildAccelerationStructureError>>()?;
 
-            Ok(ArcCommand::BuildAccelerationStructures { blas, tlas: tlases })
+            Ok(ArcCommand::BuildAccelerationStructures { blas, tlas })
         })
     }
 
     pub fn build_acceleration_structures<'a>(
         self: &Arc<Self>,
         blas_iter: impl Iterator<Item = BlasBuildEntry<'a, Arc<Blas>, Arc<Buffer>>>,
-        tlases: Vec<ArcTlasPackage>,
+        tlas_iter: impl Iterator<Item = TlasPackage<'a>>,
     ) {
-        if let Err(err) = self.build_acceleration_structures_inner(blas_iter, tlases) {
+        if let Err(err) = self.build_acceleration_structures_inner(blas_iter, tlas_iter) {
             self.device.handle_error(
                 err,
                 Some(self.label()),
@@ -197,7 +259,7 @@ impl super::CommandEncoder {
 pub(crate) fn build_acceleration_structures(
     state: &mut EncodingState,
     blases: Vec<OwnedBlasBuildEntry<ArcReferences>>,
-    mut tlases: Vec<OwnedTlasPackage<ArcReferences>>,
+    tlases: Vec<OwnedTlasPackage<ArcReferences>>,
 ) -> Result<(), BuildAccelerationStructureError> {
     profiling::scope!("build_acceleration_structures");
     state.device.require_acceleration_structures()?;
@@ -219,143 +281,58 @@ pub(crate) fn build_acceleration_structures(
     let mut tlas_storage = Vec::<TlasStore>::with_capacity(tlases.len());
     let mut instance_buffer_staging_source = Vec::<u8>::new();
 
-    // We cannot move out of `tlases` because it will be borrowed by `tlas_storage`,
-    // but each package’s `instances` is consumed by the `mem::take` below.
-    for package in tlases.iter_mut() {
+    for package in &tlases {
         profiling::scope!("tlas validation");
         let tlas = &package.tlas;
         state.tracker.tlas_s.insert_single(tlas.clone());
 
+        let build = match package.build {
+            Some(ref build) => build.clone(),
+            // Not recorded by `command_encoder_build_acceleration_structures`
+            // (a trace played): every instance, and nothing for a later
+            // build to upload a part against.
+            None => {
+                let build = crate::ray_tracing::TlasRetained::default().apply(
+                    tlas,
+                    None,
+                    &package.instances,
+                    false,
+                )?;
+                let previous = core::mem::take(&mut *tlas.retained.lock());
+                drop(previous);
+                Arc::new(build)
+            }
+        };
+
         let scratch_buffer_offset = scratch_buffer_tlas_size;
         scratch_buffer_tlas_size = scratch_buffer_tlas_size.saturating_add(align_to(
-            tlas.size_info.build_scratch_size,
+            if build.update {
+                tlas.size_info.update_scratch_size
+            } else {
+                tlas.size_info.build_scratch_size
+            },
             u64::from(state.device.alignments.ray_tracing_scratch_buffer_alignment),
         ));
 
         let first_byte_index = instance_buffer_staging_source.len();
+        instance_buffer_staging_source.extend_from_slice(&build.bytes);
 
-        let mut dependencies = Vec::new();
-        let mut seen_dependencies = FastHashSet::<TrackerIndex>::default();
-
-        let mut required_intersection_types = Vec::new();
-        let mut seen_intersection_types =
-            FastHashSet::<crate::resource::TlasIntersectionType>::default();
-
-        let mut instance_count = 0;
-
-        let mut max_intersection_idx = None;
-        for (instance_idx, instance) in mem::take(&mut package.instances)
-            .into_iter()
-            .enumerate()
-            .flat_map(|(idx, instance)| instance.map(|inst| (idx, inst)))
-        {
-            if instance.custom_data >= (1u32 << 24u32) {
-                return Err(BuildAccelerationStructureError::TlasInvalidCustomData(
-                    tlas.error_ident(),
-                    instance_idx,
-                ));
-            }
-
-            let max_intersection_idx = max_intersection_idx.get_or_insert(0);
-
-            *max_intersection_idx = (*max_intersection_idx).max(instance.intersection_index);
-
-            if instance.flags.contains(
-                wgt::AccelerationStructureInstanceFlags::FORCE_NO_OPAQUE
-                    | wgt::AccelerationStructureInstanceFlags::FORCE_OPAQUE,
-            ) {
-                return Err(BuildAccelerationStructureError::TlasInstanceFlagsInvalid(
-                    instance.flags,
-                ));
-            }
-
-            let blas = instance.blas;
-            let is_new_dependency = seen_dependencies.insert(blas.tracker_index());
-
-            if is_new_dependency {
-                state.tracker.blas_s.insert_single(blas.clone());
-            }
-
-            if instance.intersection_index >= (1u32 << 24u32) {
-                return Err(
-                    BuildAccelerationStructureError::TlasInvalidIntersectionIndex(
-                        tlas.error_ident(),
-                        instance_idx,
-                        instance.intersection_index,
-                    ),
-                );
-            } else if instance.intersection_index != 0 {
-                state
-                    .device
-                    .require_features(Features::EXPERIMENTAL_RAY_TRACING_PIPELINES)?;
-            }
-
-            state.device.raw().tlas_instance_to_bytes(
-                hal::TlasInstance {
-                    transform: instance.transform,
-                    custom_data: instance.custom_data,
-                    mask: instance.mask,
-                    blas_address: blas.handle,
-                    pipeline_intersection_data_offset: instance.intersection_index,
-                    flags: instance.flags,
-                },
-                &mut instance_buffer_staging_source,
-            );
-
-            if tlas
-                .flags
-                .contains(wgpu_types::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
-                && !blas
-                    .flags
-                    .contains(wgpu_types::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
-            {
-                return Err(
-                    BuildAccelerationStructureError::TlasDependentMissingVertexReturn(
-                        tlas.error_ident(),
-                        blas.error_ident(),
-                    ),
-                );
-            }
-
-            instance_count += 1;
-
-            let intersection_ty = crate::resource::TlasIntersectionType {
-                index: instance.intersection_index,
-                required_intersection_ty: match blas.sizes {
-                    wgt::BlasGeometrySizeDescriptors::Triangles { .. } => {
-                        crate::ray_tracing_pipeline::RayTracingIntersectionType::Triangle
-                    }
-                    wgt::BlasGeometrySizeDescriptors::AABBs { .. } => {
-                        crate::ray_tracing_pipeline::RayTracingIntersectionType::AABB
-                    }
-                },
-            };
-
-            let new_intersection_ty = seen_intersection_types.insert(intersection_ty);
-
-            if new_intersection_ty {
-                required_intersection_types.push(intersection_ty);
-            }
-
-            if is_new_dependency {
-                dependencies.push(blas);
-            }
+        for blas in build.dependencies.iter() {
+            state.tracker.blas_s.insert_single(blas.clone());
         }
+        let instance_count = build.instance_count;
 
         build_command.tlas_s_built.push(TlasBuild {
             tlas: tlas.clone(),
-            dependencies,
-            max_intersection_idx,
-            required_intersection_types,
+            dependencies: build.dependencies.clone(),
+            max_intersection_idx: build.max_intersection_idx,
+            required_intersection_types: build.required_intersection_types.clone(),
+            serial: build.serial,
+            base: build.base,
         });
-
-        if instance_count > tlas.max_instance_count {
-            return Err(BuildAccelerationStructureError::TlasInstanceCountExceeded(
-                tlas.error_ident(),
-                instance_count,
-                tlas.max_instance_count,
-            ));
-        }
+        state
+            .temp_resources
+            .push(TempResource::TlasDependencies(build.dependencies.clone()));
 
         tlas_storage.push(TlasStore {
             internal: UnsafeTlasStore {
@@ -369,7 +346,18 @@ pub(crate) fn build_acceleration_structures(
                 ),
                 scratch_buffer_offset,
             },
-            range: first_byte_index..instance_buffer_staging_source.len(),
+            uploads: build
+                .uploads
+                .iter()
+                .filter_map(|(offset, range)| {
+                    Some(hal::BufferCopy {
+                        src_offset: (first_byte_index + range.start) as u64,
+                        dst_offset: *offset,
+                        size: wgt::BufferSize::new(range.len() as u64)?,
+                    })
+                })
+                .collect(),
+            update: build.update,
         });
     }
 
@@ -403,15 +391,18 @@ pub(crate) fn build_acceleration_structures(
                 ref entries,
                 ref scratch_buffer_offset,
             },
+        update,
         ..
     } in &tlas_storage
     {
-        if tlas.update_mode == wgt::AccelerationStructureUpdateMode::PreferUpdate {
-            log::warn!("build_acceleration_structures called with PreferUpdate, but only rebuild is implemented");
-        }
         tlas_descriptors.push(hal::BuildAccelerationStructureDescriptor {
             entries,
-            mode: hal::AccelerationStructureBuildMode::Build,
+            // An update has no source: it is done in place.
+            mode: if update {
+                hal::AccelerationStructureBuildMode::Update
+            } else {
+                hal::AccelerationStructureBuildMode::Build
+            },
             flags: tlas.flags,
             source_acceleration_structure: None,
             destination_acceleration_structure: tlas.try_raw(state.snatch_guard)?,
@@ -475,13 +466,13 @@ pub(crate) fn build_acceleration_structures(
         let mut instance_buffer_barriers = Vec::new();
         for &TlasStore {
             internal: UnsafeTlasStore { ref tlas, .. },
-            ref range,
+            ref uploads,
+            ..
         } in &tlas_storage
         {
-            let size = match wgt::BufferSize::new((range.end - range.start) as u64) {
-                None => continue,
-                Some(size) => size,
-            };
+            if uploads.is_empty() {
+                continue;
+            }
             let tlas_state = tlas.state()?;
             instance_buffer_barriers.push(hal::BufferBarrier::<dyn hal::DynBuffer> {
                 buffer: tlas_state.instance_buffer.as_ref(),
@@ -498,15 +489,10 @@ pub(crate) fn build_acceleration_structures(
                         to: BufferUses::COPY_DST,
                     },
                 }]);
-                let temp = hal::BufferCopy {
-                    src_offset: range.start as u64,
-                    dst_offset: 0,
-                    size,
-                };
                 raw_encoder.copy_buffer_to_buffer(
                     staging_buffer.as_ref().unwrap().raw(),
                     tlas_state.instance_buffer.as_ref(),
-                    &[temp],
+                    uploads,
                 );
             }
         }
@@ -545,6 +531,7 @@ impl CommandBufferMutable {
         &self,
         snatch_guard: &SnatchGuard,
         command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
+        tlas_build_serials: &mut TlasBuildSerials,
     ) -> Result<(), ValidateAsActionsError> {
         profiling::scope!("CommandEncoder::[submission]::validate_as_actions");
         for action in &self.as_actions {
@@ -570,7 +557,21 @@ impl CommandBufferMutable {
                     }
 
                     for tlas_build in build.tlas_s_built.iter() {
-                        for blas in &tlas_build.dependencies {
+                        let tlas = &tlas_build.tlas;
+                        let current_serial =
+                            tlas_build_serials.get(&tlas.tracker_index()).map_or_else(
+                                || tlas.submitted_serial.load(Ordering::Relaxed),
+                                |(_, serial)| *serial,
+                            );
+                        if tlas_build.base.is_some_and(|base| base != current_serial) {
+                            return Err(ValidateAsActionsError::TlasBuiltOutOfOrder(
+                                tlas.error_ident(),
+                            ));
+                        }
+                        tlas_build_serials
+                            .insert(tlas.tracker_index(), (tlas.clone(), tlas_build.serial));
+                        for blas in tlas_build.dependencies.iter() {
+                            blas.try_raw(snatch_guard)?;
                             if blas.built_index.read().is_none() {
                                 return Err(ValidateAsActionsError::UsedUnbuiltBlas(
                                     blas.error_ident(),
@@ -579,14 +580,9 @@ impl CommandBufferMutable {
                             }
                         }
                         *tlas_build.tlas.built_index.write() = Some(build_command_index);
-                        tlas_build
-                            .tlas
-                            .dependencies
-                            .write()
-                            .clone_from(&tlas_build.dependencies);
-                        *tlas_build.tlas.max_intersection_index.write() =
-                            tlas_build.max_intersection_idx;
-                        *tlas_build.tlas.required_intersection_types.write() =
+                        *tlas.dependencies.write() = tlas_build.dependencies.clone();
+                        *tlas.max_intersection_index.write() = tlas_build.max_intersection_idx;
+                        *tlas.required_intersection_types.write() =
                             tlas_build.required_intersection_types.clone();
                     }
                 }
@@ -597,7 +593,7 @@ impl CommandBufferMutable {
                     if (*tlas_build_index).is_none() {
                         return Err(ValidateAsActionsError::UsedUnbuiltTlas(tlas.error_ident()));
                     }
-                    for blas in dependencies.deref() {
+                    for blas in dependencies.iter() {
                         let blas_build_index = *blas.built_index.read();
                         if blas_build_index.is_none() {
                             return Err(ValidateAsActionsError::UsedUnbuiltBlas(

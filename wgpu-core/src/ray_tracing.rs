@@ -9,6 +9,7 @@
 // - ([non performance] extract function in build (rust function extraction with guards is a pain))
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::{ops::Range, sync::atomic::Ordering};
 
 #[cfg(feature = "serde")]
 use macro_rules_attribute::apply;
@@ -25,7 +26,8 @@ use crate::{
     device::{DeviceError, MissingFeatures},
     resource::{
         self, Blas, BlasCompactCallback, BlasPrepareCompactResult, DestroyedResourceError,
-        InvalidResourceError, MissingBufferUsageError, ResourceErrorIdent, Tlas,
+        InvalidResourceError, Labeled, MissingBufferUsageError, ParentDevice, ResourceErrorIdent,
+        Tlas, TlasIntersectionType,
     },
 };
 
@@ -179,6 +181,9 @@ pub enum BuildAccelerationStructureError {
     #[error("Tlas {0:?} instance {1} contains an invalid custom data (more than 24bits)")]
     TlasInvalidCustomData(ResourceErrorIdent, usize),
 
+    #[error("Tlas {0:?} must have one instance per changed slot")]
+    TlasInvalidChangeRanges(ResourceErrorIdent),
+
     #[error(
         "Tlas {0:?} has {1} active instances but only {2} are allowed as specified by the descriptor at creation"
     )]
@@ -243,6 +248,7 @@ impl WebGpuError for BuildAccelerationStructureError {
             | Self::CompactedBlas(..)
             | Self::MissingIndexBuffer(..)
             | Self::TlasInvalidCustomData(..)
+            | Self::TlasInvalidChangeRanges(..)
             | Self::TlasInstanceCountExceeded(..)
             | Self::TransformMissing(..)
             | Self::UseTransformMissing(..)
@@ -281,6 +287,8 @@ pub enum ValidateAsActionsError {
         u32,
         Option<crate::ray_tracing_pipeline::RayTracingIntersectionType>,
     ),
+    #[error("Tlas {0:?} was updated or built with only its changed instances, and another build of it was submitted since that was recorded")]
+    TlasBuiltOutOfOrder(ResourceErrorIdent),
 }
 
 impl WebGpuError for ValidateAsActionsError {
@@ -291,7 +299,8 @@ impl WebGpuError for ValidateAsActionsError {
             | Self::UsedUnbuiltBlas(..)
             | Self::BlasNewerThenTlas(..)
             | Self::TlasIntersectionInvalid(..)
-            | Self::TlasInstancesIntersectionIndicesDiffer(..) => ErrorType::Validation,
+            | Self::TlasInstancesIntersectionIndicesDiffer(..)
+            | Self::TlasBuiltOutOfOrder(..) => ErrorType::Validation,
         }
     }
 }
@@ -341,21 +350,329 @@ pub struct TlasInstance<'a, Blas = Arc<resource::Blas>> {
     pub custom_data: u32,
     pub mask: u8,
     pub intersection_index: u32,
+    pub flags: wgt::AccelerationStructureInstanceFlags,
 }
 
 pub struct TlasPackage<'a, Tlas = Arc<resource::Tlas>, Blas = Arc<resource::Blas>> {
     pub tlas: Tlas,
     pub instances: Box<dyn Iterator<Item = Option<TlasInstance<'a, Blas>>> + 'a>,
     pub lowest_unmodified: u32,
+    /// What changed since the caller's previous build of these instances, to
+    /// convert and upload only that. `None` uploads every instance.
+    pub changes: Option<TlasChanges<'a>>,
+    /// Build from scratch even where the top level could be updated
+    /// ([`wgt::AccelerationStructureUpdateMode::PreferUpdate`]).
+    pub rebuild: bool,
+}
+
+/// Which instances of a [`TlasPackage`] changed since the previous build
+/// call made with the same `source`.
+pub struct TlasChanges<'a> {
+    /// The caller's object that tracks the changes of one list of instances
+    /// (never 0, unique among them).
+    pub source: u64,
+    /// Build calls made with `source` before this one.
+    pub seq: u32,
+    /// The slots of [`TlasPackage::instances`] that may differ from the ones
+    /// `source` passed in its previous call, as ranges in ascending order
+    /// that do not overlap; the number of slots never changes.
+    pub dirty: Vec<Range<u32>>,
+    /// The instances of the `dirty` slots, in that order.
+    pub instances: Box<dyn Iterator<Item = Option<TlasInstance<'a>>> + 'a>,
+}
+
+/// What one recorded build of a top level uploads and refers to.
+#[derive(Debug)]
+pub struct TlasBuildData {
+    /// Hal instances to upload: where in the instance buffer each part of
+    /// `bytes` goes.
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) uploads: Vec<(u64, Range<usize>)>,
+    /// Instances in the whole top level.
+    pub(crate) instance_count: u32,
+    pub(crate) dependencies: Arc<Vec<Arc<Blas>>>,
+    pub(crate) max_intersection_idx: Option<u32>,
+    pub(crate) required_intersection_types: Arc<[TlasIntersectionType]>,
+    /// Number of this build among the top level's recorded ones (from 1).
+    pub(crate) serial: u64,
+    /// A build that uploads a part of the instances or updates the
+    /// structure: the serial of the build whose instances the buffer and
+    /// the structure must hold when this one runs.
+    pub(crate) base: Option<u64>,
+    /// Update the structure in place instead of building it.
+    pub(crate) update: bool,
+}
+
+/// The instances of a top level as of its last recorded build.
+#[derive(Debug, Default)]
+pub(crate) struct TlasRetained {
+    /// [`TlasChanges::source`] and [`TlasChanges::seq`] of that build (0: none tracks them).
+    pub(crate) source: u64,
+    pub(crate) seq: u32,
+    /// [`TlasBuildData::serial`] of that build.
+    pub(crate) serial: u64,
+    /// Each slot's bottom level and hal instance bytes.
+    slots: Vec<Option<(Arc<Blas>, u32)>>,
+    bytes: Vec<u8>,
+    /// Slots holding an instance.
+    count: u32,
+    /// The bottom levels in use, each once: with the number of slots using
+    /// them by address, and as the list builds refer to.
+    uses: crate::FastHashMap<(usize, u32), (Arc<Blas>, u32)>,
+    dependencies: Arc<Vec<Arc<Blas>>>,
+    max_intersection_idx: Option<u32>,
+    required_intersection_types: Arc<[TlasIntersectionType]>,
+}
+
+impl TlasRetained {
+    pub(crate) fn slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Takes `instances` as the slots of the `dirty` ranges in order, or as
+    /// every slot, and returns the build that brings the instance buffer of
+    /// `tlas` from the last recorded build's contents to these: an update of
+    /// the structure that build left where `update` allows one and the
+    /// number of instances stays.
+    pub(crate) fn apply(
+        &mut self,
+        tlas: &Tlas,
+        dirty: Option<&[Range<u32>]>,
+        instances: &[Option<ArcTlasInstance>],
+        update: bool,
+    ) -> Result<TlasBuildData, BuildAccelerationStructureError> {
+        let count_before = self.count;
+        let stride = tlas.device.alignments.raw_tlas_instance_size as usize;
+        let partial = dirty.is_some();
+        if !partial {
+            self.slots.clear();
+            self.slots.resize(instances.len(), None);
+            self.bytes.clear();
+            self.bytes.resize(instances.len() * stride, 0);
+            self.count = 0;
+            self.uses.clear();
+        }
+        let every = 0..instances.len() as u32;
+        let ranges = dirty.unwrap_or(core::slice::from_ref(&every));
+
+        // Whether the instances after these move in the buffer (it holds no
+        // empty slots), and whether the set of bottom levels changes.
+        let mut moved = !partial;
+        let mut relinked = !partial;
+        // An instance without a bottom level's address is inactive, and
+        // becoming active or inactive takes a build.
+        let mut inactive = false;
+        let mut rest = instances;
+        let mut encoded = Vec::with_capacity(stride);
+        for range in ranges {
+            let (changed, after) = rest.split_at(range.len());
+            rest = after;
+            for (slot, instance) in (range.start as usize..).zip(changed) {
+                let binding = instance
+                    .as_ref()
+                    .map(|instance| (&instance.blas, instance.intersection_index));
+                let was = &mut self.slots[slot];
+                if let Some(instance) = instance {
+                    let blas = &instance.blas;
+                    blas.check_is_valid()?;
+                    blas.same_device(&tlas.device)?;
+                    if instance.custom_data >= 1 << 24 {
+                        return Err(BuildAccelerationStructureError::TlasInvalidCustomData(
+                            tlas.error_ident(),
+                            slot,
+                        ));
+                    }
+                    if instance.flags.contains(
+                        wgt::AccelerationStructureInstanceFlags::FORCE_NO_OPAQUE
+                            | wgt::AccelerationStructureInstanceFlags::FORCE_OPAQUE,
+                    ) {
+                        return Err(BuildAccelerationStructureError::TlasInstanceFlagsInvalid(
+                            instance.flags,
+                        ));
+                    }
+                    if instance.intersection_index >= 1 << 24 {
+                        return Err(
+                            BuildAccelerationStructureError::TlasInvalidIntersectionIndex(
+                                tlas.error_ident(),
+                                slot,
+                                instance.intersection_index,
+                            ),
+                        );
+                    }
+                    if instance.intersection_index != 0 {
+                        tlas.device
+                            .require_features(wgt::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES)?;
+                    }
+                    if tlas
+                        .flags
+                        .contains(wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
+                        && !blas
+                            .flags
+                            .contains(wgt::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN)
+                    {
+                        return Err(
+                            BuildAccelerationStructureError::TlasDependentMissingVertexReturn(
+                                tlas.error_ident(),
+                                blas.error_ident(),
+                            ),
+                        );
+                    }
+
+                    encoded.clear();
+                    tlas.device.raw().tlas_instance_to_bytes(
+                        hal::TlasInstance {
+                            transform: instance.transform,
+                            custom_data: instance.custom_data,
+                            mask: instance.mask,
+                            blas_address: blas.handle,
+                            pipeline_intersection_data_offset: instance.intersection_index,
+                            flags: instance.flags,
+                        },
+                        &mut encoded,
+                    );
+                    self.bytes[slot * stride..][..stride].copy_from_slice(&encoded);
+                    inactive |= blas.handle == 0
+                        || was
+                            .as_ref()
+                            .is_some_and(|(previous, _)| previous.handle == 0);
+                }
+                match (was.as_ref(), binding) {
+                    (Some((previous, previous_index)), Some((blas, index)))
+                        if Arc::ptr_eq(previous, blas) && *previous_index == index =>
+                    {
+                        continue
+                    }
+                    (Some(_), None) => {
+                        moved = true;
+                        self.count -= 1;
+                    }
+                    (None, Some(_)) => {
+                        moved = true;
+                        self.count += 1;
+                    }
+                    _ => {}
+                }
+                if let Some((blas, index)) = was.take() {
+                    let key = (Arc::as_ptr(&blas) as usize, index);
+                    let uses = self
+                        .uses
+                        .get_mut(&key)
+                        .expect("a slot's bottom level is counted");
+                    uses.1 -= 1;
+                    if uses.1 == 0 {
+                        self.uses.remove(&key);
+                        relinked = true;
+                    }
+                }
+                if let Some((blas, index)) = binding {
+                    let uses = self
+                        .uses
+                        .entry((Arc::as_ptr(blas) as usize, index))
+                        .or_insert_with(|| {
+                            relinked = true;
+                            (blas.clone(), 0)
+                        });
+                    uses.1 += 1;
+                    *was = Some((blas.clone(), index));
+                }
+            }
+        }
+        if self.count > tlas.max_instance_count {
+            return Err(BuildAccelerationStructureError::TlasInstanceCountExceeded(
+                tlas.error_ident(),
+                self.count,
+                tlas.max_instance_count,
+            ));
+        }
+        if relinked {
+            let mut seen_blases = crate::FastHashSet::default();
+            let mut intersection_types = crate::FastHashSet::default();
+            let mut dependencies = Vec::new();
+            for (&(ptr, index), (blas, _)) in &self.uses {
+                if seen_blases.insert(ptr) {
+                    dependencies.push(blas.clone());
+                }
+                intersection_types.insert(TlasIntersectionType {
+                    index,
+                    required_intersection_ty: match blas.sizes {
+                        wgt::BlasGeometrySizeDescriptors::Triangles { .. } => {
+                            crate::ray_tracing_pipeline::RayTracingIntersectionType::Triangle
+                        }
+                        wgt::BlasGeometrySizeDescriptors::AABBs { .. } => {
+                            crate::ray_tracing_pipeline::RayTracingIntersectionType::AABB
+                        }
+                    },
+                });
+            }
+            self.dependencies = Arc::new(dependencies);
+            self.max_intersection_idx = intersection_types.iter().map(|ty| ty.index).max();
+            self.required_intersection_types = intersection_types.into_iter().collect();
+        }
+
+        // The changed slots' instances, or everything from the first of them
+        // on where instances moved, as they lie in the instance buffer.
+        let rest_of_buffer = ranges.first().map_or(0, |range| range.start)..self.slots.len() as u32;
+        let spans = if moved {
+            core::slice::from_ref(&rest_of_buffer)
+        } else {
+            ranges
+        };
+        let full = self.count as usize == self.slots.len();
+        let mut bytes = Vec::new();
+        let mut uploads = Vec::new();
+        let (mut at, mut before) = (0, 0);
+        for span in spans {
+            let (start, end) = (span.start as usize, span.end as usize);
+            before += if full {
+                start - at
+            } else {
+                self.slots[at..start].iter().flatten().count()
+            };
+            let from = bytes.len();
+            for slot in start..end {
+                if self.slots[slot].is_some() {
+                    bytes.extend_from_slice(&self.bytes[slot * stride..][..stride]);
+                }
+            }
+            if bytes.len() > from {
+                uploads.push(((before * stride) as u64, from..bytes.len()));
+            }
+            before += (bytes.len() - from) / stride;
+            at = end;
+        }
+
+        // An update keeps the number of instances (Vulkan: `primitiveCount`
+        // as in the last build) and which of them are active; their
+        // transforms, masks, custom data and bottom levels may change. Empty
+        // slots are not written to the instance buffer at all.
+        let update = update && !inactive && self.count == count_before && self.count != 0;
+        let base = (partial || update).then_some(self.serial);
+        self.serial = tlas.build_serial.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(TlasBuildData {
+            bytes,
+            uploads,
+            instance_count: self.count,
+            dependencies: self.dependencies.clone(),
+            max_intersection_idx: self.max_intersection_idx,
+            required_intersection_types: self.required_intersection_types.clone(),
+            serial: self.serial,
+            base,
+            update,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TlasBuild {
     pub tlas: Arc<Tlas>,
-    pub dependencies: Vec<Arc<Blas>>,
+    pub dependencies: Arc<Vec<Arc<Blas>>>,
     pub max_intersection_idx: Option<u32>,
-    pub required_intersection_types: Vec<resource::TlasIntersectionType>,
+    pub required_intersection_types: Arc<[TlasIntersectionType]>,
+    pub serial: u64,
+    pub base: Option<u64>,
 }
+
+pub(crate) type TlasBuildSerials = crate::FastHashMap<crate::track::TrackerIndex, (Arc<Tlas>, u64)>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AsBuild {
@@ -456,8 +773,12 @@ pub type ArcTlasInstance = OwnedTlasInstance<ArcReferences>;
 #[cfg_attr(feature = "serde", apply(serde_object_reference_struct))]
 pub struct OwnedTlasPackage<R: ReferenceType> {
     pub tlas: R::Tlas,
+    /// The instances: every slot, or with `build` the ones it uploads.
     pub instances: Vec<Option<OwnedTlasInstance<R>>>,
     pub lowest_unmodified: u32,
+    /// The build as recorded, `None` to upload `instances` as every slot.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub build: Option<Arc<TlasBuildData>>,
 }
 
 pub type ArcTlasPackage = OwnedTlasPackage<ArcReferences>;

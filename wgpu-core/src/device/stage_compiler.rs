@@ -66,6 +66,7 @@ pub(super) struct StageCompiler<'d> {
 pub(super) struct CompiledStage<'a> {
     module: StageModule<'a>,
     pub entry_point: String,
+    pub reads_draw_index: bool,
     constants: Cow<'a, naga::back::PipelineConstants>,
     zero_initialize_workgroup_memory: bool,
 }
@@ -174,6 +175,8 @@ impl<'d> StageCompiler<'d> {
 
                 let interface =
                     validation::Interface::new(&module, &info, self.device.limits.clone());
+                let reads_draw_index = stage_bit == wgt::ShaderStages::VERTEX
+                    && interface.reads_draw_index(stage.to_naga(), &entry_point);
                 self.io = interface
                     .check_stage(
                         &mut self.resources,
@@ -223,6 +226,7 @@ impl<'d> StageCompiler<'d> {
                         device: self.device,
                         raw: ManuallyDrop::new(raw),
                     }),
+                    reads_draw_index,
                     entry_point,
                     // The overrides have already been applied.
                     constants: Cow::Owned(Default::default()),
@@ -238,6 +242,7 @@ impl<'d> StageCompiler<'d> {
                 Ok(CompiledStage {
                     module: StageModule::Passthrough(&**raw),
                     entry_point,
+                    reads_draw_index: true,
                     constants: Cow::Borrowed(&desc.constants),
                     zero_initialize_workgroup_memory: desc.zero_initialize_workgroup_memory,
                 })

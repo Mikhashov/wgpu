@@ -15,6 +15,7 @@ use core::{
 };
 use smallvec::SmallVec;
 use thiserror::Error;
+use wgpu_sync::atomic::AtomicU64;
 use wgt::{
     error::{ErrorType, WebGpuError},
     math::align_to,
@@ -1242,7 +1243,7 @@ impl Buffer {
                         },
                     };
                     let mut pending_writes = queue.pending_writes.lock();
-                    let encoder = pending_writes.activate();
+                    let encoder = pending_writes.activate(device).ok()?;
                     unsafe {
                         encoder.transition_buffers(&[transition_dst]);
                         // Buffers allocate at least `COPY_BUFFER_ALIGNMENT` bytes, so
@@ -3870,14 +3871,17 @@ pub struct Tlas {
     pub(crate) flags: wgt::AccelerationStructureFlags,
     pub(crate) update_mode: wgt::AccelerationStructureUpdateMode,
     pub(crate) built_index: RwLock<Option<NonZeroU64>>,
-    pub(crate) dependencies: RwLock<Vec<Arc<Blas>>>,
+    pub(crate) dependencies: RwLock<Arc<Vec<Arc<Blas>>>>,
     pub(crate) max_intersection_index: RwLock<Option<u32>>,
+    pub(crate) retained: Mutex<crate::ray_tracing::TlasRetained>,
+    pub(crate) build_serial: AtomicU64,
+    pub(crate) submitted_serial: AtomicU64,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
     pub(crate) tracking_data: TrackingData,
     /// The intersections that are required to be of a certain type
     /// if using a ray tracing pipeline.
-    pub(crate) required_intersection_types: RwLock<Vec<TlasIntersectionType>>,
+    pub(crate) required_intersection_types: RwLock<Arc<[TlasIntersectionType]>>,
 }
 
 impl Drop for Tlas {
@@ -3930,12 +3934,15 @@ impl Tlas {
             flags: desc.flags,
             update_mode: desc.update_mode,
             built_index: RwLock::new(rank::TLAS_BUILT_INDEX, None),
-            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Vec::new()),
+            dependencies: RwLock::new(rank::TLAS_DEPENDENCIES, Arc::default()),
+            retained: Mutex::new(rank::TLAS_RETAINED, Default::default()),
+            build_serial: AtomicU64::new(0),
+            submitted_serial: AtomicU64::new(0),
             device,
             max_intersection_index: RwLock::new(rank::TLAS_MAX_INTERSECTION_IDX, None),
             required_intersection_types: RwLock::new(
                 rank::TLAS_REQUIRED_INTERSECTION_TYPES,
-                Vec::new(),
+                Arc::default(),
             ),
         })
     }

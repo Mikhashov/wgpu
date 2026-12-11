@@ -218,6 +218,7 @@ pub trait DynCommandEncoder: DynResource + core::fmt::Debug {
         max_count: u32,
     );
     unsafe fn encode_deferred_multi_draws(&mut self);
+    unsafe fn set_indirect_count_validated(&mut self, validated: bool);
 
     /// Dynamic version of [CommandEncoder::begin_compute_pass]
     unsafe fn begin_compute_pass(&mut self, desc: &ComputePassDescriptor<dyn DynQuerySet>);
@@ -645,6 +646,10 @@ impl<C: CommandEncoder + DynResource> DynCommandEncoder for C {
                 max_count,
             )
         };
+    }
+
+    unsafe fn set_indirect_count_validated(&mut self, validated: bool) {
+        unsafe { C::set_indirect_count_validated(self, validated) };
     }
 
     unsafe fn draw_mesh_tasks_indirect_count(

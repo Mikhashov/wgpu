@@ -2537,6 +2537,7 @@ pub(super) fn encode_render_pass(
                     };
                     multi_draw_indirect_count(
                         &mut state,
+                        &mut indirect_draw_validation_batcher,
                         device,
                         buffer,
                         offset,
@@ -3389,6 +3390,7 @@ fn multi_draw_indirect(
 
 fn multi_draw_indirect_count(
     state: &mut State,
+    indirect_draw_validation_batcher: &mut crate::indirect_validation::DrawBatcher,
     device: &Arc<Device>,
     indirect_buffer: Arc<Buffer>,
     offset: u64,
@@ -3428,11 +3430,41 @@ fn multi_draw_indirect_count(
     indirect_buffer.same_device(device)?;
     count_buffer.same_device(device)?;
 
-    state
-        .pass
-        .scope
-        .buffers
-        .merge_single(&indirect_buffer, wgt::BufferUses::INDIRECT)?;
+    // D3D12 adds a command's first instance and base vertex to what the
+    // vertex buffers are read at, but not to `instance_index` and
+    // `vertex_index`: those take them from special constants, which only the
+    // validation pass writes (into its own copy of the commands). A count
+    // draw goes through it there when the pipeline bound now reads either;
+    // one that reads neither keeps the native path, whose cost does not grow
+    // with `max_count`.
+    let dx12 = device.backend() == wgt::Backend::Dx12;
+    let validated = max_count != 0
+        && family != DrawCommandFamily::DrawMeshTasks
+        && dx12
+        && device.indirect_validation.is_some()
+        && state
+            .pipeline
+            .as_ref()
+            .is_none_or(|pipeline| pipeline.reads_draw_index);
+    if dx12 {
+        // The hal picks the command signature by it.
+        unsafe {
+            state
+                .pass
+                .base
+                .raw_encoder
+                .set_indirect_count_validated(validated);
+        }
+    }
+
+    state.pass.scope.buffers.merge_single(
+        &indirect_buffer,
+        if validated {
+            wgt::BufferUses::STORAGE_READ_ONLY
+        } else {
+            wgt::BufferUses::INDIRECT
+        },
+    )?;
 
     indirect_buffer.check_usage(BufferUsages::INDIRECT)?;
     let indirect_raw = indirect_buffer.try_raw(state.pass.base.snatch_guard)?;
@@ -3487,6 +3519,31 @@ fn multi_draw_indirect_count(
             MemoryInitKind::NeedsInitializedMemory,
         ),
     );
+
+    let (indirect_raw, offset) = if validated {
+        let (dst_index, dst_offset) = indirect_draw_validation_batcher.add_contiguous(
+            state.pass.base.indirect_draw_validation_resources,
+            device,
+            &indirect_buffer,
+            offset,
+            max_count,
+            family,
+            if family == DrawCommandFamily::DrawIndexed {
+                state.index.limit
+            } else {
+                state.vertex.limits.vertex_limit
+            },
+            state.vertex.limits.instance_limit,
+        )?;
+        let dst_buffer = state
+            .pass
+            .base
+            .indirect_draw_validation_resources
+            .get_dst_buffer(dst_index);
+        (dst_buffer, dst_offset)
+    } else {
+        (indirect_raw, offset)
+    };
 
     match family {
         DrawCommandFamily::Draw => unsafe {
